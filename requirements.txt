@@ -1,0 +1,6 @@
+python-chess
+streamlit
+plotly
+pandas
+python-dotenv
+pytest

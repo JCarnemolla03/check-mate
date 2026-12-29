@@ -1,0 +1,9 @@
+[Event "Invalid Game Test"]
+[Site "Local"]
+[Date "2026.12.28"]
+[Round "1"]
+[White "Test Player"]
+[Black "Test Opponent"]
+[Result "*"]
+
+1. e4 e5 2. Nf3 Nc6 3. Qh8 *
