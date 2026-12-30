@@ -3,4 +3,5 @@ streamlit
 plotly
 pandas
 python-dotenv
+openai>=1.0
 pytest

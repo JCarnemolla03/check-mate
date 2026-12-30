@@ -24,6 +24,10 @@ def isolated_database(monkeypatch, tmp_path):
     monkeypatch.setenv("CHECKMATE_DB_PATH", str(tmp_path / "viewer.db"))
 
 
+def analyzed(app):
+    return any(item.value.startswith(("Analysis complete", "Saved analysis")) for item in app.caption)
+
+
 def open_sample():
     app = AppTest.from_file(str(APP_PATH)).run()
     app.selectbox(key="sample_choice").select("immortal_game.pgn").run()
@@ -63,7 +67,7 @@ def test_source_controls_and_switching_without_a_file():
     assert not app.selectbox(key="sample_choice").disabled
 
     app.radio(key="source_kind").set_value("upload").run()
-    assert app.selectbox(key="sample_choice").disabled
+    assert not app.sidebar.selectbox and len(app.file_uploader) == 1
     assert app.session_state["game"].total_plies == 45
     assert app.session_state["ply"] == 8
 
@@ -440,12 +444,12 @@ def test_full_game_cache_review_and_arrow(monkeypatch, tmp_path):
     assert lifecycle == ["created", "closed"]
     assert len(app.session_state["analysis_cache"]) == 4
     assert len(app.session_state["game_analysis_cache"]) == 1
-    assert app.success
-    assert not any(element.value == "Move review" for element in app.subheader)
+    assert analyzed(app)
+    assert not any(element.value == "#### Move review" for element in app.markdown)
 
     app.slider[0].set_value(1).run()
     result = next(iter(app.session_state["game_analysis_cache"].values()))
-    assert any(element.value == "Move review" for element in app.subheader)
+    assert any(element.value == "#### Move review" for element in app.markdown)
     assert any("Played move:" in element.value and "1. e4" in element.value for element in app.markdown)
     assert any("Best alternative:" in element.value and result.positions[0].best_move_san in element.value for element in app.markdown)
     assert arrows[-1] == result.positions[1].best_move_uci
@@ -474,30 +478,30 @@ def test_full_game_cache_review_and_arrow(monkeypatch, tmp_path):
     assert len(searches) == 4
 
     app.number_input(key="analysis_depth").set_value(5).run()
-    assert not app.success and arrows[-1] is None
+    assert not analyzed(app) and arrows[-1] is None
     assert board_classifications[-1] is None
-    assert not any(element.value == "Move review" for element in app.subheader)
+    assert not any(element.value == "#### Move review" for element in app.markdown)
     app.number_input(key="analysis_depth").set_value(4).run()
-    assert app.success and arrows[-1] == result.positions[1].best_move_uci
+    assert analyzed(app) and arrows[-1] == result.positions[1].best_move_uci
 
     settings["config"] = replace(settings["config"], threads=2)
     app.run()
-    assert not app.success and arrows[-1] is None
+    assert not analyzed(app) and arrows[-1] is None
     settings["config"] = replace(settings["config"], threads=1)
     app.run()
-    assert app.success
+    assert analyzed(app)
 
     settings["fail"] = True
     app.button(key="analyze_full_game").click().run()
     assert "full search failed" in app.error[0].value
-    assert app.success
+    assert analyzed(app)
     assert next(iter(app.session_state["game_analysis_cache"].values())) == result
     assert app.session_state["analysis_cache"][(app.session_state["game_source"], 0, settings["config"])] == result.positions[0]
     assert lifecycle[-2:] == ["created", "closed"]
 
     settings["fail"] = False
     upload(app, b"1. d4 d5 *", name="other.pgn")
-    assert not app.success and arrows[-1] is None
+    assert not analyzed(app) and arrows[-1] is None
     app.button(key="analyze_full_game").click().run()
     assert len(searches) == 8
     assert len(app.session_state["game_analysis_cache"]) == 2
@@ -545,8 +549,11 @@ def test_classification_dashboard_and_board_toggle(monkeypatch, tmp_path):
     app.button(key="analyze_full_game").click().run()
     assert len(searches) == 3
     assert any("Mistake" in label and "?" in label for label in app.radio(key="move_history").options)
-    assert any(element.value == "Evaluation graph" for element in app.subheader)
-    assert any(element.value == "Player statistics" for element in app.subheader)
+    assert len(app.get("plotly_chart")) == 1
+    assert [tab.label for tab in app.tabs] == ["Analysis", "AI Coach", "Moves", "Statistics"]
+    app.session_state["workspace"] = "Statistics"
+    app.run()
+    assert len(app.metric) == 2
 
     app.slider[0].set_value(1).run()
     assert highlights[-1] == MoveClassification.MISTAKE
@@ -591,7 +598,7 @@ def test_saved_game_and_analysis_load_in_new_session_without_engine(monkeypatch,
     upload(first, b'[White "Alice"]\n[Black "Bob"]\n[Event "Match"]\n\n1. e4 e5 *')
     first.button(key="analyze_full_game").click().run()
     assert len(searches) == 3
-    assert "new analysis" in first.success[0].value
+    assert analyzed(first)
     saved_games = src.database.list_games()
     assert len(saved_games) == 1
     run = src.database.list_analysis_runs(saved_games[0]["id"])[0]
@@ -605,7 +612,7 @@ def test_saved_game_and_analysis_load_in_new_session_without_engine(monkeypatch,
     second = AppTest.from_file(str(APP_PATH), default_timeout=20).run()
     second.radio(key="source_kind").set_value("saved").run()
     second.selectbox(key="saved_game_choice").select(saved_games[0]["id"]).run()
-    assert "Saved database analysis loaded" in second.success[0].value
+    assert any("Saved analysis" in item.value for item in second.caption)
     assert second.session_state["game"].total_plies == 2
     assert len(second.session_state["analysis_cache"]) == 3
     second.button[2].click().run()
@@ -613,6 +620,8 @@ def test_saved_game_and_analysis_load_in_new_session_without_engine(monkeypatch,
     assert len(searches) == 3 and not second.exception
 
     alice = next(player["id"] for player in src.database.list_players() if player["name"] == "Alice")
+    second.session_state["workspace"] = "Statistics"
+    second.run()
     second.selectbox(key="history_player").select(alice).run()
     assert any("Analyzed games:" in element.value and "1" in element.value for element in second.markdown)
     assert not second.exception
@@ -654,7 +663,7 @@ def test_save_failure_keeps_completed_analysis_in_session(monkeypatch, tmp_path)
     app = AppTest.from_file(str(APP_PATH), default_timeout=20).run()
     upload(app, b"1. e4 e5 *")
     app.button(key="analyze_full_game").click().run()
-    assert app.success
+    assert analyzed(app)
     assert any("could not be saved" in element.value for element in app.warning)
     assert len(app.session_state["game_analysis_cache"]) == 1
     assert not app.exception

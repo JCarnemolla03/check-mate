@@ -25,8 +25,7 @@ CREATE TABLE IF NOT EXISTS analysis_runs (
     threads INTEGER NOT NULL CHECK (threads > 0),
     hash_mb INTEGER NOT NULL CHECK (hash_mb > 0),
     analysis_version INTEGER NOT NULL,
-    analyzed_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-    UNIQUE (game_id, engine_path, engine_fingerprint, depth, threads, hash_mb, analysis_version)
+    analyzed_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
 
 CREATE TABLE IF NOT EXISTS position_evaluations (
@@ -71,6 +70,7 @@ CREATE TABLE IF NOT EXISTS coaching_reports (
     model_identifier TEXT NOT NULL,
     prompt_version TEXT NOT NULL,
     response TEXT NOT NULL,
+    history_json TEXT,
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
     FOREIGN KEY (analysis_run_id, move_ply) REFERENCES move_analyses(analysis_run_id, ply)
 );
@@ -80,3 +80,20 @@ CREATE INDEX IF NOT EXISTS idx_games_black ON games(black_player_id);
 CREATE INDEX IF NOT EXISTS idx_analysis_runs_game ON analysis_runs(game_id, analyzed_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_move_analyses_color ON move_analyses(analysis_run_id, color);
 CREATE INDEX IF NOT EXISTS idx_coaching_reports_run ON coaching_reports(analysis_run_id);
+
+-- Preserve legacy duplicates but reject new reports for the same game and selection.
+CREATE TRIGGER IF NOT EXISTS coaching_once BEFORE INSERT ON coaching_reports
+WHEN EXISTS (
+    SELECT 1 FROM coaching_reports c
+    JOIN analysis_runs old_run ON old_run.id = c.analysis_run_id
+    JOIN analysis_runs new_run ON new_run.game_id = old_run.game_id
+    WHERE new_run.id = NEW.analysis_run_id AND (
+        (NEW.report_type = 'move' AND c.report_type = 'move' AND c.move_ply = NEW.move_ply)
+        OR (NEW.report_type IN ('summary_white', 'summary_black') AND c.report_type = NEW.report_type)
+        OR (NEW.report_type IN ('history_white', 'history_black')
+            AND c.report_type IN ('history_white', 'history_black') AND c.player_id IS NEW.player_id)
+    )
+)
+BEGIN
+    SELECT RAISE(ABORT, 'Coaching report already saved');
+END;

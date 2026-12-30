@@ -25,9 +25,9 @@ CheckMate is an AI-assisted chess analysis and coaching application in active de
 - [x] Evaluation graph and analysis dashboard
 
 ### v0.2 — AI Chess Coach
-- [ ] LLM integration
-- [ ] Engine-grounded move explanations
-- [ ] Personalized feedback and post-game summaries
+- [x] Groq integration via the OpenAI Python SDK
+- [x] Engine-grounded move explanations
+- [x] Personalized feedback and post-game summaries
 
 ### v0.3 — Player Analytics
 - [x] SQLite integration and persistent game history
@@ -40,7 +40,7 @@ Future development may include Chess.com and Lichess imports, personalized tacti
 
 **Current:** Python, Streamlit, python-chess, Stockfish, SQLite, Plotly, pytest.
 
-**Planned:** LLM API.
+**Optional coaching:** Groq via the OpenAI Python SDK.
 
 ## Getting Started
 
@@ -90,7 +90,7 @@ The app automatically initializes `database/checkmate.db`; the local database
 and its SQLite sidecar files are ignored by Git. Set `CHECKMATE_DB_PATH` to use
 another location, such as a temporary test database. The tracked
 [schema](database/schema.sql) contains players, games, analysis runs, position
-evaluations, move analyses, and a reserved coaching-reports table. Writes of a
+evaluations, move analyses, and a coaching-reports table. Writes of a
 completed analysis are transactional, and foreign keys are enabled on every
 connection. [SQL examples](database/examples.sql) demonstrate player-color
 filtering, aggregate classification counts, and highest-loss moves. Automatic
@@ -107,9 +107,31 @@ Compatible-run reuse requires the same requested settings, executable path,
 binary fingerprint, and analysis schema version. Historical statistics select
 the most recent schema-compatible run per game, breaking timestamp ties by run
 ID, regardless of engine settings. Different depths or engines can therefore
-affect comparisons. Reanalysis with identical settings replaces the compatible
-run; runs referenced by coaching reports are protected from replacement.
+affect comparisons. Reanalysis reuses the latest compatible run unless a report
+references it. In that case, SQLite keeps the original and saves a new run at the
+same settings.
 Undefined centipawn losses are excluded from averages.
+
+## AI coaching
+
+Configure the four LLM settings shown in .env.example with your own Groq key.
+The viewer and engine work without a key. After saving a full-game analysis,
+open **AI coach** below the statistics. Choose a side for a game summary or player history,
+or navigate to a played move for an explanation. Only **Generate coaching**
+contacts Groq. Generation is available once per game and move, summary side,
+or history player. Failed requests or saves can be retried.
+
+Move explanations send only that move's engine evidence, including both positions.
+Game summaries use side statistics and selected moves from the current game.
+History reports use aggregate SQLite statistics across both colors for the
+player on the selected side. History includes the latest analysis per game, which may include this
+game. Player names and PGN headers stay local. Positions can still identify games.
+
+SQLite keeps each successful response with its model, prompt version and analysis
+run. Saved reports open across depths, even before another analysis. Their tables
+use the original run or a snapshot of the history used for coaching. Earlier
+history reports without a snapshot show only the saved interpretation.
+AI explanations can be wrong. Use Stockfish to verify recommendations.
 
 ## PGN Support
 
@@ -140,5 +162,5 @@ independent searches can change these estimates and mate predictions.
 ## Development Status
 
 The viewer, evaluation dashboard, full-game review, and local history are
-functional. AI coaching is not yet implemented. The application is intended for
+functional, including optional AI coaching. The application is intended for
 local development and is not currently production-ready.

@@ -178,8 +178,11 @@ def test_reports_protect_analysis_from_replacement(tmp_path):
             """INSERT INTO coaching_reports (analysis_run_id, report_type, move_ply, model_identifier, prompt_version, response)
                VALUES (?, ?, ?, ?, ?, ?)""", (run_id, "move", 1, "model", "1", "report"),
         )
-    with pytest.raises(ValueError, match="coaching reports"):
-        save_analysis(game, make_analysis(game, config, [10, 20, 30]), path)
+    updated = make_analysis(game, config, [10, 20, 30])
+    new_run = save_analysis(game, updated, path)
+    assert new_run != run_id
+    assert get_compatible_analysis(game, config, path) == updated
+    assert save_analysis(game, updated, path) == new_run
     assert get_analysis(run_id, path) == original
 
 
@@ -205,3 +208,34 @@ def test_real_engine_analysis_persists_if_available(tmp_path):
     run_id = save_analysis(game, result, path)
     assert get_analysis(run_id, path) == result
     assert get_compatible_analysis(game, config, path) == result
+
+def test_legacy_run_migration_preserves_children_and_reports(tmp_path):
+    from src.database import SCHEMA_PATH, coaching_context
+
+    path = tmp_path / "legacy.db"
+    schema = SCHEMA_PATH.read_text(encoding="utf8").split("CREATE TRIGGER")[0]
+    schema = schema.replace("    history_json TEXT,\n", "")
+    start = schema.index("CREATE TABLE IF NOT EXISTS analysis_runs")
+    end = schema.index("\n);", start)
+    schema = schema[:end] + ",\n    UNIQUE (game_id, engine_path, engine_fingerprint, depth, threads, hash_mb, analysis_version)" + schema[end:]
+    with connect(path) as db:
+        db.executescript(schema)
+        db.execute("""INSERT INTO games (game_hash, headers_json, moves_uci_json, starting_fen, result)
+                      VALUES ('legacy', '{}', '[]', 'fen', '*')""")
+        db.execute("""INSERT INTO analysis_runs (id, game_id, engine_path, engine_fingerprint, depth,
+                      threads, hash_mb, analysis_version) VALUES (42,1,'engine','hash',5,1,16,1)""")
+        db.execute("""INSERT INTO position_evaluations (analysis_run_id, ply, fen, pv_san_json, pv_uci_json)
+                      VALUES (42,1,'fen','[]','[]')""")
+        db.execute("""INSERT INTO move_analyses (analysis_run_id, ply, move_number, color, played_san,
+                      played_uci, classification) VALUES (42,1,1,'white','e4','e2e4','Good')""")
+        for response in ("first", "second"):
+            db.execute("""INSERT INTO coaching_reports (analysis_run_id, report_type, move_ply, model_identifier,
+                          prompt_version, response) VALUES (42,'move',1,'model','1',?)""", (response,))
+    initialize_database(path)
+    initialize_database(path)
+    assert coaching_context(42, "white", 1, path)[1]["response"] == "second"
+    with connect(path) as db:
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert [row[0] for row in db.execute("SELECT response FROM coaching_reports ORDER BY id")] == ["first", "second"]
+        assert db.execute("SELECT played_san FROM move_analyses WHERE analysis_run_id=42").fetchone()[0] == "e4"
+        assert db.execute("SELECT depth FROM analysis_runs WHERE id=42").fetchone()[0] == 5

@@ -1,4 +1,4 @@
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from functools import lru_cache
 from hashlib import sha256
 import json
@@ -42,7 +42,27 @@ def connect(path: str | Path | None = None):
 
 def initialize_database(path: str | Path | None = None) -> None:
     with connect(path) as connection:
-        connection.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
+        schema = SCHEMA_PATH.read_text(encoding="utf-8")
+        # SQLite cannot drop a table-level UNIQUE constraint in place. Keep all
+        # child references pointing at analysis_runs while copying the original IDs.
+        legacy = any(row["origin"] == "u" for row in connection.execute("PRAGMA index_list(analysis_runs)"))
+        if legacy:
+            connection.executescript("""
+                PRAGMA foreign_keys = OFF;
+                PRAGMA legacy_alter_table = ON;
+                BEGIN IMMEDIATE;
+                DROP INDEX IF EXISTS idx_analysis_runs_game;
+                ALTER TABLE analysis_runs RENAME TO legacy_runs;
+            """ + schema + """
+                INSERT INTO analysis_runs SELECT * FROM legacy_runs;
+                DROP TABLE legacy_runs;
+            """)
+        else:
+            connection.executescript(schema)
+        if not any(row["name"] == "history_json" for row in connection.execute("PRAGMA table_info(coaching_reports)")):
+            connection.execute("ALTER TABLE coaching_reports ADD COLUMN history_json TEXT")
+        if legacy and connection.execute("PRAGMA foreign_key_check").fetchone():
+            raise sqlite3.IntegrityError("Analysis migration failed foreign key verification.")
 
 
 def game_hash(game: ParsedGame) -> str:
@@ -170,23 +190,27 @@ def save_analysis(game: ParsedGame, analysis: GameAnalysis, path: str | Path | N
     engine_path = str(config.path.resolve())
     fingerprint = engine_fingerprint(config)
     with connect(path) as connection:
+        connection.execute("BEGIN IMMEDIATE")
         game_id = _save_game(connection, game)
-        connection.execute(
-            """INSERT INTO analysis_runs (game_id, engine_path, engine_fingerprint, engine_identity,
-               depth, threads, hash_mb, analysis_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-               ON CONFLICT (game_id, engine_path, engine_fingerprint, depth, threads, hash_mb, analysis_version)
-               DO UPDATE SET engine_identity = excluded.engine_identity,
-                   analyzed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')""",
-            (game_id, engine_path, fingerprint, analysis.engine_identity, config.depth, config.threads, config.hash_mb, ANALYSIS_VERSION),
-        )
+        settings = (game_id, engine_path, fingerprint, config.depth, config.threads, config.hash_mb, ANALYSIS_VERSION)
         row = connection.execute(
             """SELECT id FROM analysis_runs WHERE game_id = ? AND engine_path = ? AND engine_fingerprint = ?
-               AND depth = ? AND threads = ? AND hash_mb = ? AND analysis_version = ?""",
-            (game_id, engine_path, fingerprint, config.depth, config.threads, config.hash_mb, ANALYSIS_VERSION),
+               AND depth = ? AND threads = ? AND hash_mb = ? AND analysis_version = ?
+               ORDER BY analyzed_at DESC, id DESC LIMIT 1""", settings,
         ).fetchone()
-        run_id = row[0]
-        if connection.execute("SELECT 1 FROM coaching_reports WHERE analysis_run_id = ? LIMIT 1", (run_id,)).fetchone():
-            raise ValueError("An analysis with coaching reports cannot be overwritten.")
+        if row and not connection.execute(
+            "SELECT 1 FROM coaching_reports WHERE analysis_run_id = ? LIMIT 1", (row["id"],)
+        ).fetchone():
+            run_id = row["id"]
+            connection.execute("""UPDATE analysis_runs SET engine_identity = ?,
+                analyzed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?""",
+                (analysis.engine_identity, run_id))
+        else:
+            run_id = connection.execute(
+                """INSERT INTO analysis_runs (game_id, engine_path, engine_fingerprint, depth, threads,
+                   hash_mb, analysis_version, engine_identity) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (*settings, analysis.engine_identity),
+            ).lastrowid
         connection.executemany(
             """INSERT INTO position_evaluations (analysis_run_id, ply, fen, centipawns, mate, terminal,
                outcome, best_move_san, best_move_uci, pv_san_json, pv_uci_json, depth)
@@ -256,6 +280,11 @@ def get_analysis(run_id: int, path: str | Path | None = None) -> GameAnalysis | 
 
 
 def get_compatible_analysis(game: ParsedGame, config: EngineConfig, path: str | Path | None = None) -> GameAnalysis | None:
+    run_id = compatible_run_id(game, config, path)
+    return get_analysis(run_id, path) if run_id else None
+
+
+def compatible_run_id(game: ParsedGame, config: EngineConfig, path: str | Path | None = None) -> int | None:
     fingerprint = engine_fingerprint(config)
     if not fingerprint:
         return None
@@ -264,7 +293,57 @@ def get_compatible_analysis(game: ParsedGame, config: EngineConfig, path: str | 
         row = connection.execute(
             """SELECT r.id FROM analysis_runs AS r JOIN games AS g ON g.id = r.game_id
                WHERE g.game_hash = ? AND r.engine_path = ? AND r.engine_fingerprint = ?
-               AND r.depth = ? AND r.threads = ? AND r.hash_mb = ? AND r.analysis_version = ?""",
+               AND r.depth = ? AND r.threads = ? AND r.hash_mb = ? AND r.analysis_version = ?
+               ORDER BY r.analyzed_at DESC, r.id DESC LIMIT 1""",
             (game_hash(game), str(config.path.resolve()), fingerprint, config.depth, config.threads, config.hash_mb, ANALYSIS_VERSION),
         ).fetchone()
-    return get_analysis(row[0], path) if row else None
+    return row[0] if row else None
+
+
+def _report_type(color, ply, historical):
+    if ply:
+        return "move"
+    return f"history_{color}" if historical else f"summary_{color}"
+
+
+def game_reports(identity, path=None):
+    """Look up reports by game hash even without a compatible analysis."""
+    with connect(path) as connection:
+        game = connection.execute("SELECT * FROM games WHERE game_hash = ?", (identity,)).fetchone()
+        if not game:
+            return {}, {}
+        players = {side: game[f"{side}_player_id"] for side in ("white", "black")}
+        rows = connection.execute("""
+            SELECT c.*, r.depth FROM coaching_reports c JOIN analysis_runs r ON r.id = c.analysis_run_id
+            WHERE r.game_id = ? ORDER BY c.id
+        """, (game["id"],))
+        reports = {}
+        for row in rows:
+            kind = row["report_type"]
+            if kind in ("history_white", "history_black"):
+                for side, player_id in players.items():
+                    if player_id and player_id == row["player_id"]:
+                        reports[(f"history_{side}", None)] = dict(row)
+            else:
+                reports[(kind, row["move_ply"])] = dict(row)
+    return players, reports
+
+
+def coaching_context(run_id: int, color: str, ply: int | None, path=None, *, historical=False):
+    with connect(path) as connection:
+        identity = connection.execute("""SELECT g.game_hash FROM games g
+            JOIN analysis_runs r ON g.id = r.game_id WHERE r.id = ?""", (run_id,)).fetchone()[0]
+    players, reports = game_reports(identity, path)
+    return players[color], reports.get((_report_type(color, ply, historical), ply))
+
+
+def save_coaching_report(run_id, player_id, color, ply, model, version, response, path=None, *,
+                         historical=False, history=None, transaction=None):
+    snapshot = {key: history[key] for key in ("summary", "by_color")} if history else None
+    with (nullcontext(transaction) if transaction else connect(path)) as connection:
+        connection.execute("""
+            INSERT INTO coaching_reports
+            (analysis_run_id, player_id, report_type, move_ply, model_identifier, prompt_version, response, history_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """, (run_id, player_id, _report_type(color, ply, historical), ply, model, version, response,
+              json.dumps(snapshot) if snapshot else None))
