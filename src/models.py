@@ -67,6 +67,7 @@ class GameAnalysis:
     moves: tuple[MoveAnalysis, ...]
     white: PlayerStatistics
     black: PlayerStatistics
+    engine_identity: str | None = None
 
 
 @dataclass(frozen=True)

@@ -1,5 +1,6 @@
 from dataclasses import replace
 from pathlib import Path
+import sqlite3
 
 import pytest
 import streamlit as st
@@ -10,11 +11,17 @@ import src.game_parser
 import src.analyzer
 import src.board_renderer
 import src.engine
+import src.database
 import src.visualization
 from src.models import EngineConfig, MoveClassification, PositionAnalysis
 
 
 APP_PATH = Path(__file__).resolve().parents[1] / "app.py"
+
+
+@pytest.fixture(autouse=True)
+def isolated_database(monkeypatch, tmp_path):
+    monkeypatch.setenv("CHECKMATE_DB_PATH", str(tmp_path / "viewer.db"))
 
 
 def open_sample():
@@ -552,4 +559,102 @@ def test_classification_dashboard_and_board_toggle(monkeypatch, tmp_path):
     assert highlights[-1] == MoveClassification.MISTAKE
     assert graph_positions[-1] == 1
     assert len(searches) == 3
+    assert not app.exception
+
+
+def test_saved_game_and_analysis_load_in_new_session_without_engine(monkeypatch, tmp_path):
+    executable = tmp_path / "stockfish"
+    executable.write_bytes(b"mock executable")
+    config = EngineConfig(executable, 4, 1, 16)
+    searches = []
+
+    class FakeEngine:
+        identity = "Test Stockfish"
+
+        def __init__(self, config):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def analyze(self, board):
+            searches.append(board.fen())
+            move = next(iter(board.legal_moves))
+            return PositionAnalysis(board.fen(), 20, None, board.san(move), move.uci(), (), (), 4)
+
+    monkeypatch.setattr(src.engine, "load_engine_config", lambda: config)
+    monkeypatch.setattr(src.analyzer, "StockfishEngine", FakeEngine)
+    first = AppTest.from_file(str(APP_PATH), default_timeout=20).run()
+    upload(first, b'[White "Alice"]\n[Black "Bob"]\n[Event "Match"]\n\n1. e4 e5 *')
+    first.button(key="analyze_full_game").click().run()
+    assert len(searches) == 3
+    assert "new analysis" in first.success[0].value
+    saved_games = src.database.list_games()
+    assert len(saved_games) == 1
+    run = src.database.list_analysis_runs(saved_games[0]["id"])[0]
+    assert run["engine_identity"] == "Test Stockfish"
+
+    class NeverStart:
+        def __init__(self, config):
+            raise AssertionError("A saved analysis must not start Stockfish")
+
+    monkeypatch.setattr(src.analyzer, "StockfishEngine", NeverStart)
+    second = AppTest.from_file(str(APP_PATH), default_timeout=20).run()
+    second.radio(key="source_kind").set_value("saved").run()
+    second.selectbox(key="saved_game_choice").select(saved_games[0]["id"]).run()
+    assert "Saved database analysis loaded" in second.success[0].value
+    assert second.session_state["game"].total_plies == 2
+    assert len(second.session_state["analysis_cache"]) == 3
+    second.button[2].click().run()
+    assert any("1. e4" in element.value for element in second.markdown)
+    assert len(searches) == 3 and not second.exception
+
+    alice = next(player["id"] for player in src.database.list_players() if player["name"] == "Alice")
+    second.selectbox(key="history_player").select(alice).run()
+    assert any("Analyzed games:" in element.value and "1" in element.value for element in second.markdown)
+    assert not second.exception
+
+
+def test_database_failure_does_not_break_game_viewing(monkeypatch):
+    def fail_database():
+        raise sqlite3.OperationalError("database is unavailable")
+
+    monkeypatch.setattr(src.database, "initialize_database", fail_database)
+    app = open_sample()
+    assert app.warning
+    assert app.session_state["game"].total_plies == 45
+    assert not app.exception
+
+
+def test_save_failure_keeps_completed_analysis_in_session(monkeypatch, tmp_path):
+    config = EngineConfig(tmp_path / "stockfish", 4, 1, 16)
+
+    class FakeEngine:
+        def __init__(self, config):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def analyze(self, board):
+            return PositionAnalysis(board.fen(), 0, None, None, None, (), (), 4)
+
+    def fail_save(*args):
+        raise sqlite3.OperationalError("disk unavailable")
+
+    monkeypatch.setattr(src.engine, "load_engine_config", lambda: config)
+    monkeypatch.setattr(src.analyzer, "StockfishEngine", FakeEngine)
+    monkeypatch.setattr(src.database, "save_analysis", fail_save)
+    app = AppTest.from_file(str(APP_PATH), default_timeout=20).run()
+    upload(app, b"1. e4 e5 *")
+    app.button(key="analyze_full_game").click().run()
+    assert app.success
+    assert any("could not be saved" in element.value for element in app.warning)
+    assert len(app.session_state["game_analysis_cache"]) == 1
     assert not app.exception

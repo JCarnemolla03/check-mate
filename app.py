@@ -1,15 +1,19 @@
 from dataclasses import replace
 from hashlib import sha256
+import json
 from pathlib import Path
+import sqlite3
 
 import chess
 import streamlit as st
 
 from src.analyzer import analyze_game, game_identity
 from src.board_renderer import render_board
+from src.database import get_analysis, get_compatible_analysis, get_game, initialize_database, list_games, list_players, save_analysis
 from src.engine import StockfishEngine, board_for_position, load_engine_config
 from src.game_parser import load_pgn, parse_pgn
 from src.models import MoveClassification
+from src.player_analytics import get_player_analytics
 from src.visual_style import CLASSIFICATION_STYLES, MARKDOWN_COLORS, history_color_css
 from src.visualization import board_with_evaluation, evaluation_figure, selected_graph_ply, statistics_figure
 
@@ -91,11 +95,22 @@ for key, value in {
 	"game_source_label": None,
 	"analysis_cache": {},
 	"game_analysis_cache": {},
+	"analysis_origins": {},
 }.items():
 	st.session_state.setdefault(key, value)
 
 st.sidebar.title("Check:primary[Mate]")
 st.sidebar.subheader("Game source")
+
+try:
+	initialize_database()
+	saved_games = list_games()
+	players = list_players()
+	database_available = True
+except (sqlite3.Error, OSError, ValueError) as error:
+	saved_games, players = [], []
+	database_available = False
+	st.sidebar.warning(f"Saved games unavailable: {error}")
 
 try:
 	if not SAMPLE_DIR.is_dir():
@@ -111,8 +126,8 @@ if st.session_state.get("sample_choice") not in [None, *sample_names]:
 
 st.sidebar.radio(
 	"Choose a source",
-	["sample", "upload"],
-	format_func=lambda source: "Sample game" if source == "sample" else "Upload PGN",
+	["sample", "upload", "saved"],
+	format_func=lambda source: {"sample": "Sample game", "upload": "Upload PGN", "saved": "Saved game"}[source],
 	horizontal=True,
 	key="source_kind",
 )
@@ -127,6 +142,64 @@ st.sidebar.file_uploader(
 	"Upload a PGN", type="pgn", key="uploaded_pgn",
 	disabled=st.session_state.source_kind != "upload",
 )
+saved_labels = {}
+for saved in saved_games:
+	try:
+		headers = json.loads(saved["headers_json"])
+		if not isinstance(headers, dict):
+			raise ValueError("Invalid saved game metadata.")
+	except (TypeError, ValueError):
+		st.sidebar.warning("A saved game's metadata could not be read.")
+		continue
+	saved_labels[saved["id"]] = f"{headers.get('White', '?')} vs {headers.get('Black', '?')} - {headers.get('Event', '?')} - {headers.get('Date', '?')}"
+if st.session_state.get("saved_game_choice") not in [None, *saved_labels]:
+	st.session_state.saved_game_choice = None
+st.sidebar.selectbox(
+	"Saved game", [None, *saved_labels],
+	format_func=lambda game_id: "Select a saved game" if game_id is None else saved_labels[game_id],
+	key="saved_game_choice", disabled=st.session_state.source_kind != "saved" or not saved_labels,
+)
+
+st.sidebar.divider()
+with st.sidebar.expander("Player history"):
+	player_labels = {player["id"]: player["name"] for player in players}
+	if st.session_state.get("history_player") not in [None, *player_labels]:
+		st.session_state.history_player = None
+	player_id = st.selectbox(
+		"Player", [None, *player_labels],
+		format_func=lambda value: "Select a player" if value is None else player_labels[value],
+		key="history_player", disabled=not player_labels,
+	)
+	if not player_labels:
+		st.caption("No saved players yet.")
+	elif player_id is not None:
+		try:
+			history = get_player_analytics(player_id)
+			if history is not None:
+				summary = history["summary"]
+				average = f'{summary["average_centipawn_loss"]:.1f}' if summary["average_centipawn_loss"] is not None else "Not available"
+				st.write(f"**Analyzed games:** {summary['analyzed_games']}")
+				st.write(f"**Moves:** {summary['total_moves']} | **Scored:** {summary['scored_moves']}")
+				st.write(f"**Average CPL:** {average}")
+				st.write(f"**Mistakes:** {summary['mistakes']} | **Blunders:** {summary['blunders']}")
+				if summary["analyzed_games"]:
+					st.write(f"**Per game:** {summary['mistakes_per_game']:.1f} mistakes, {summary['blunders_per_game']:.1f} blunders")
+				for color in ("white", "black"):
+					side = history["by_color"][color]
+					if side:
+						side_average = f'{side["average_centipawn_loss"]:.1f}' if side["average_centipawn_loss"] is not None else "Not available"
+						st.write(f"**As {color}:** {side['analyzed_games']} games, {side['total_moves']} moves, average CPL {side_average}")
+				st.caption("Classification counts")
+				st.write(", ".join(f"{classification}: {count}" for classification, count in history["classification_counts"].items()))
+				st.caption("Recent games and critical moves")
+				for item in history["games"]:
+					st.write(f"{item['headers'].get('Event', '?')} - {item['player_color']} - {item['total_moves']} moves")
+				for item in history["highest_centipawn_loss_moves"][:5]:
+					st.write(f"Game {item['game_id']}, ply {item['ply']}: {item['played_san']} ({item['centipawn_loss']} cp)")
+				for item in history["significant_mate_errors"][:5]:
+					st.write(f"Game {item['game_id']}, ply {item['ply']}: {item['played_san']} - {item['mate_annotation']}")
+		except (sqlite3.Error, OSError, ValueError) as error:
+			st.warning(f"Player history unavailable: {error}")
 
 source_kind = st.session_state.source_kind
 try:
@@ -140,6 +213,9 @@ try:
 		content = sample_path.read_bytes()
 		source_id = ("sample", str(sample_path), sha256(content).hexdigest())
 		source_label = sample_path.stem.replace("_", " ").title()
+	elif source_kind == "saved" and st.session_state.saved_game_choice in saved_labels:
+		source_id = ("saved", st.session_state.saved_game_choice)
+		source_label = saved_labels[st.session_state.saved_game_choice]
 	else:
 		source_id = None
 
@@ -154,6 +230,10 @@ try:
 		try:
 			if source_kind == "sample":
 				game = load_pgn(sample_path)
+			elif source_kind == "saved":
+				game = get_game(st.session_state.saved_game_choice)
+				if game is None:
+					raise ValueError("The saved game no longer exists.")
 			else:
 				game = parse_pgn(content.decode("utf-8-sig"))
 		except UnicodeError:
@@ -165,7 +245,7 @@ try:
 				st.session_state.load_error = "This game uses an unsupported variant. Choose a standard chess game."
 			else:
 				st.session_state.load_error = "Invalid PGN. Please check the game and try another file."
-		except OSError:
+		except (OSError, sqlite3.Error):
 			st.session_state.load_error = "This game couldn't be opened. Please try again."
 		else:
 			st.session_state.game = game
@@ -226,8 +306,22 @@ with history_column:
 	full_key = (st.session_state.game_source, game_identity(game), config) if config else None
 	analysis = st.session_state.analysis_cache.get(analysis_key)
 	full_analysis = st.session_state.game_analysis_cache.get(full_key)
+	if full_analysis is None and config is not None and database_available:
+		try:
+			saved_analysis = get_compatible_analysis(game, config)
+			if saved_analysis is not None:
+				st.session_state.game_analysis_cache[full_key] = saved_analysis
+				st.session_state.analysis_cache.update({
+					(st.session_state.game_source, index, config): item
+					for index, item in enumerate(saved_analysis.positions)
+				})
+				st.session_state.analysis_origins[full_key] = "saved"
+				full_analysis = saved_analysis
+				analysis = saved_analysis.positions[ply]
+		except (sqlite3.Error, OSError, ValueError) as error:
+			st.warning(f"Saved analysis unavailable: {error}")
 
-	if st.button("Analyze full game", key="analyze_full_game"):
+	if st.button("Reanalyze game" if full_analysis is not None else "Analyze full game", key="analyze_full_game"):
 		if config_error:
 			st.error(config_error)
 		else:
@@ -244,13 +338,19 @@ with history_column:
 				})
 				full_analysis = completed_analysis
 				analysis = completed_analysis.positions[ply]
+				st.session_state.analysis_origins[full_key] = "new"
+				try:
+					save_analysis(game, completed_analysis)
+				except (sqlite3.Error, OSError, ValueError) as error:
+					st.warning(f"Analysis completed but could not be saved: {error}")
 			except (ValueError, RuntimeError, OSError, chess.engine.EngineError) as error:
 				st.error(f"Full-game analysis failed: {error}")
 			finally:
 				progress.empty()
 
 	if full_analysis is not None:
-		st.success("Full-game analysis complete.")
+		origin = st.session_state.analysis_origins.get(full_key, "new")
+		st.success("Saved database analysis loaded." if origin == "saved" else "Full-game analysis complete (new analysis).")
 
 	if full_analysis is not None and ply > 0:
 		review = full_analysis.moves[ply - 1]

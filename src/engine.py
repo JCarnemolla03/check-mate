@@ -63,6 +63,10 @@ class StockfishEngine:
 		self.config = config
 		self._engine: chess.engine.SimpleEngine | None = None
 
+	@property
+	def identity(self) -> str | None:
+		return self._engine.id.get("name") if self._engine is not None else None
+
 	def __enter__(self):
 		try:
 			self._engine = chess.engine.SimpleEngine.popen_uci(str(self.config.path))

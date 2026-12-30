@@ -12,6 +12,7 @@ CheckMate is an AI-assisted chess analysis and coaching application in active de
 - Full-game move review with classifications and separate White and Black statistics.
 - Interactive evaluation graph, orientation-aware evaluation bar, and colored move classifications.
 - Optional orange mistake and red blunder highlights on the board.
+- SQLite-backed saved games, completed analysis runs, and historical player statistics.
 - PGN validation, error handling, and automated regression tests.
 
 ## Roadmap
@@ -29,16 +30,17 @@ CheckMate is an AI-assisted chess analysis and coaching application in active de
 - [ ] Personalized feedback and post-game summaries
 
 ### v0.3 — Player Analytics
-- [ ] SQLite integration and persistent game history
-- [ ] Persistent performance statistics and recurring mistake identification
+- [x] SQLite integration and persistent game history
+- [x] Historical move-classification and centipawn-loss statistics
+- [ ] Recurring mistake identification
 
 Future development may include Chess.com and Lichess imports, personalized tactical exercises, and playable chess against Stockfish.
 
 ## Technology Stack
 
-**Current:** Python, Streamlit, python-chess, Stockfish, pytest.
+**Current:** Python, Streamlit, python-chess, Stockfish, SQLite, Plotly, pytest.
 
-**Planned:** Plotly, Pandas, SQLite, LLM API.
+**Planned:** LLM API.
 
 ## Getting Started
 
@@ -59,6 +61,9 @@ Select a sample game or upload a PGN, navigate to a position, and select
 **Analyze position**. Adjust the depth or hide the recommendation arrow in the
 analysis panel. Select **Analyze full game** to review each played move and
 view player statistics. Evaluations are shown from White's perspective.
+Completed full-game analyses are saved automatically. Choose **Saved game** to
+reopen one, or use **Player history** for historical statistics. Compatible saved
+analyses load without another engine search; **Reanalyze game** runs a new search.
 The current board shows the best next move in blue. The best alternative to a
 played move is reported in Move Review or can be obtained by analyzing the
 previous position; it is not drawn on the current board. Select a graph point to
@@ -78,6 +83,33 @@ path (for example `bin/stockfish`) and ensure it is executable. Optional
 `STOCKFISH_DEPTH` (1-30), `STOCKFISH_THREADS`, and `STOCKFISH_HASH_MB` settings
 control analysis. Stockfish is GPL-licensed; its source and license are available
 from the [Stockfish project](https://github.com/official-stockfish/Stockfish).
+
+## SQLite and Historical Analytics
+
+The app automatically initializes `database/checkmate.db`; the local database
+and its SQLite sidecar files are ignored by Git. Set `CHECKMATE_DB_PATH` to use
+another location, such as a temporary test database. The tracked
+[schema](database/schema.sql) contains players, games, analysis runs, position
+evaluations, move analyses, and a reserved coaching-reports table. Writes of a
+completed analysis are transactional, and foreign keys are enabled on every
+connection. [SQL examples](database/examples.sql) demonstrate player-color
+filtering, aggregate classification counts, and highest-loss moves. Automatic
+schema migrations are not yet provided; back up data before manual schema changes.
+
+Games are reconstructed from their recorded starting FEN, headers, and mainline
+UCI moves; original comments and variations are not retained. Deduplication uses
+the starting position, moves, and standard game metadata, so incomplete or changed
+metadata can prevent a match. Player identity uses SQLite's ASCII-only NOCASE
+comparison of PGN names: aliases may be split and different people with the same name may be merged.
+Unknown names are not linked to a historical player.
+
+Compatible-run reuse requires the same requested settings, executable path,
+binary fingerprint, and analysis schema version. Historical statistics select
+the most recent schema-compatible run per game, breaking timestamp ties by run
+ID, regardless of engine settings. Different depths or engines can therefore
+affect comparisons. Reanalysis with identical settings replaces the compatible
+run; runs referenced by coaching reports are protected from replacement.
+Undefined centipawn losses are excluded from averages.
 
 ## PGN Support
 
@@ -107,6 +139,6 @@ independent searches can change these estimates and mate predictions.
 
 ## Development Status
 
-The viewer, evaluation dashboard, individual-position analysis, and full-game
-review are functional. AI coaching is not yet implemented. The application is
-intended for local development and is not currently production-ready.
+The viewer, evaluation dashboard, full-game review, and local history are
+functional. AI coaching is not yet implemented. The application is intended for
+local development and is not currently production-ready.

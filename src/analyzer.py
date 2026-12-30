@@ -115,6 +115,7 @@ def analyze_game(
 	total = len(game.positions)
 
 	with StockfishEngine(config) as engine:
+		engine_identity = getattr(engine, "identity", None)
 		for index, position in enumerate(game.positions):
 			if index:
 				if position.uci is None:
@@ -152,4 +153,5 @@ def analyze_game(
 		moves=tuple(moves),
 		white=player_statistics(moves, "white"),
 		black=player_statistics(moves, "black"),
+		engine_identity=engine_identity,
 	)
