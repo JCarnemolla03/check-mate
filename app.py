@@ -1,11 +1,17 @@
+from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 
 import chess
 import streamlit as st
 
+from src.analyzer import analyze_game, game_identity
 from src.board_renderer import render_board
+from src.engine import StockfishEngine, board_for_position, load_engine_config
 from src.game_parser import load_pgn, parse_pgn
+from src.models import MoveClassification
+from src.visual_style import CLASSIFICATION_STYLES, MARKDOWN_COLORS, history_color_css
+from src.visualization import board_with_evaluation, evaluation_figure, selected_graph_ply, statistics_figure
 
 
 SAMPLE_DIR = Path(__file__).resolve().parent / "data" / "sample_games"
@@ -24,11 +30,52 @@ def select_history_position():
 	set_ply(st.session_state.move_history)
 
 
+def select_graph_position(widget_key):
+	selected = selected_graph_ply(st.session_state.get(widget_key), len(st.session_state.game.positions))
+	if selected is not None:
+		set_ply(selected)
+
+
 def move_label(position):
 	if position.ply == 0:
 		return "Starting position"
 	dots = "." if position.color == "white" else "..."
 	return f"{position.move_number}{dots} {position.san}"
+
+
+def history_label(game, full_analysis, index):
+	label = move_label(game.positions[index])
+	if full_analysis is not None and index > 0:
+		classification = full_analysis.moves[index - 1].classification
+		style = CLASSIFICATION_STYLES[classification]
+		label += f" :{MARKDOWN_COLORS[classification]}[**{style.symbol} {style.label}**]"
+	return label
+
+
+def evaluation_label(analysis):
+	if analysis.terminal:
+		return analysis.terminal
+	if analysis.mate is not None:
+		return f"Mate {analysis.mate:+d}"
+	if analysis.centipawns is not None:
+		return f"{analysis.centipawns / 100:+.2f}"
+	return "Not available"
+
+
+def evaluation_balance(analysis):
+	if analysis.outcome == "1-0":
+		return 100
+	if analysis.outcome == "0-1":
+		return 0
+	if analysis.outcome == "1/2-1/2":
+		return 50
+	if analysis.terminal:
+		return None
+	if analysis.mate is not None:
+		return 100 if analysis.mate > 0 else 0 if analysis.mate < 0 else None
+	if analysis.centipawns is not None:
+		return round(max(0, min(100, 50 + analysis.centipawns / 20)))
+	return None
 
 
 st.set_page_config(page_title="CheckMate", layout="wide")
@@ -42,6 +89,8 @@ for key, value in {
 	"attempted_source": None,
 	"load_error": None,
 	"game_source_label": None,
+	"analysis_cache": {},
+	"game_analysis_cache": {},
 }.items():
 	st.session_state.setdefault(key, value)
 
@@ -159,19 +208,151 @@ st.session_state.position_slider = ply
 st.session_state.move_history = ply
 
 board_column, history_column = st.columns([1.2, 0.8], gap="large")
+with history_column:
+	st.subheader("Engine analysis")
+	try:
+		base_config = load_engine_config()
+		config_error = None
+	except ValueError as error:
+		base_config = None
+		config_error = str(error)
+
+	depth = st.number_input(
+		"Search depth", min_value=1, max_value=30,
+		value=base_config.depth if base_config else 15, key="analysis_depth",
+	)
+	config = replace(base_config, depth=depth) if base_config else None
+	analysis_key = (st.session_state.game_source, ply, config) if config else None
+	full_key = (st.session_state.game_source, game_identity(game), config) if config else None
+	analysis = st.session_state.analysis_cache.get(analysis_key)
+	full_analysis = st.session_state.game_analysis_cache.get(full_key)
+
+	if st.button("Analyze full game", key="analyze_full_game"):
+		if config_error:
+			st.error(config_error)
+		else:
+			progress = st.progress(0, text=f"Analyzing position 0 of {len(game.positions)}")
+			try:
+				def update_progress(completed, total):
+					progress.progress(completed / total, text=f"Analyzing position {completed} of {total}")
+
+				completed_analysis = analyze_game(game, config, update_progress)
+				st.session_state.game_analysis_cache[full_key] = completed_analysis
+				st.session_state.analysis_cache.update({
+					(st.session_state.game_source, index, config): item
+					for index, item in enumerate(completed_analysis.positions)
+				})
+				full_analysis = completed_analysis
+				analysis = completed_analysis.positions[ply]
+			except (ValueError, RuntimeError, OSError, chess.engine.EngineError) as error:
+				st.error(f"Full-game analysis failed: {error}")
+			finally:
+				progress.empty()
+
+	if full_analysis is not None:
+		st.success("Full-game analysis complete.")
+
+	if full_analysis is not None and ply > 0:
+		review = full_analysis.moves[ply - 1]
+		style = CLASSIFICATION_STYLES[review.classification]
+		st.subheader("Move review")
+		st.write(f":primary[**Played move:**] {move_label(position)}")
+		st.html(f'<span style="display:inline-block;background:{style.color};color:#101518;font-weight:700;padding:3px 8px;border-radius:4px">{style.symbol} {style.label}</span>')
+		st.write(f":primary[**Best alternative:**] {review.best_san or 'Not available'}")
+		st.write(f":primary[**Before (White):**] {evaluation_label(review.before)}")
+		st.write(f":primary[**After (White):**] {evaluation_label(review.after)}")
+		st.write(f":primary[**Centipawn loss:**] {review.centipawn_loss if review.centipawn_loss is not None else 'Not available'}")
+		if review.mate_annotation:
+			st.write(f":primary[**Mate:**] {review.mate_annotation}")
+
+	st.subheader("Current position analysis")
+	if st.button("Analyze position", key="analyze_position", icon=":material/search:"):
+		if config_error:
+			st.error(config_error)
+		elif analysis is None:
+			try:
+				with st.spinner("Analyzing position..."):
+					board = board_for_position(game, ply)
+					with StockfishEngine(config) as engine:
+						analysis = engine.analyze(board)
+				st.session_state.analysis_cache[analysis_key] = analysis
+			except (ValueError, RuntimeError, OSError, chess.engine.EngineError) as error:
+				st.error(f"Analysis failed: {error}")
+
+	show_arrow = st.checkbox("Best next move", value=True, key="show_recommendation")
+	show_alternative = st.checkbox("Best alternative", value=False, key="show_alternative", disabled=ply == 0)
+	show_classification = st.checkbox("Highlight mistakes", value=True, key="show_classification")
+	previous_key = (st.session_state.game_source, ply - 1, config) if config and ply > 0 else None
+	previous_analysis = st.session_state.analysis_cache.get(previous_key)
+	if show_alternative and ply > 0 and previous_analysis is None:
+		if st.button("Analyze previous position", key="analyze_previous"):
+			if config_error:
+				st.error(config_error)
+			else:
+				try:
+					with st.spinner("Analyzing previous position..."):
+						previous_board = board_for_position(game, ply - 1)
+						with StockfishEngine(config) as engine:
+							previous_analysis = engine.analyze(previous_board)
+					st.session_state.analysis_cache[previous_key] = previous_analysis
+				except (ValueError, RuntimeError, OSError, chess.engine.EngineError) as error:
+					st.error(f"Analysis failed: {error}")
+	if show_alternative and ply > 0 and previous_analysis is not None and not previous_analysis.best_move_uci:
+		st.info("No best alternative is available for the previous position.")
+	if show_alternative and ply > 0 and previous_analysis and previous_analysis.best_move_uci:
+		st.write(f":orange[**Before {move_label(position)}:**] {previous_analysis.best_move_san or previous_analysis.best_move_uci}")
+	if analysis is not None:
+		side_to_move = "White" if chess.Board(position.fen).turn == chess.WHITE else "Black"
+		st.write(f":primary[**Side to move:**] {side_to_move}")
+		balance = evaluation_balance(analysis)
+		if balance is not None:
+			st.progress(balance, text=f"White  |  {evaluation_label(analysis)}  |  Black")
+		if analysis.terminal:
+			st.write(f":primary[**Position:**] {analysis.terminal}")
+		else:
+			st.write(f":primary[**Evaluation (White):**] {evaluation_label(analysis)}")
+			st.write(f":primary[**Recommended move:**] {analysis.best_move_san or 'Not available'}")
+			st.write(f":primary[**Principal variation:**] {' '.join(analysis.pv_san) or 'Not available'}")
+		st.write(f":primary[**Search depth:**] {analysis.depth if analysis.depth is not None else 'Not reported'}")
+
+	st.divider()
+	st.subheader("Move history")
+	if full_analysis is not None:
+		st.html(history_color_css([move.classification for move in full_analysis.moves]))
+	with st.container(height=560, border=False):
+		st.radio(
+			"Move history",
+			range(len(game.positions)),
+			format_func=lambda index: history_label(game, full_analysis, index),
+			key="move_history",
+			on_change=select_history_position,
+			label_visibility="collapsed",
+		)
+
 with board_column:
 	st.subheader(f"{game.headers.get('White', '?')} vs {game.headers.get('Black', '?')}")
+	st.caption(f"Evaluation (White): {evaluation_label(analysis) if analysis else 'Not analyzed'}")
+	board_svg = render_board(
+		position, flipped=st.session_state.orientation == "Black", size=560,
+		recommended_move=analysis.best_move_uci if analysis and show_arrow else None,
+		classification=full_analysis.moves[ply - 1].classification if full_analysis and ply > 0 and show_classification else None,
+	)
 	st.image(
-		render_board(position, flipped=st.session_state.orientation == "Black", size=560),
+		board_with_evaluation(board_svg, analysis, flipped=st.session_state.orientation == "Black"),
 		width=560,
-		alt=f"Chessboard at {move_label(position)}",
+		alt=f"Chessboard at {move_label(position)}. Evaluation from White's perspective: {evaluation_label(analysis) if analysis else 'Not analyzed'}",
 	)
 
-	first, previous, following, final = st.columns(4)
-	first.button(":material/first_page:", help="First position", on_click=set_ply, args=(0,), disabled=ply == 0, width="stretch")
-	previous.button(":material/chevron_left:", help="Previous position", on_click=set_ply, args=(ply - 1,), disabled=ply == 0, width="stretch")
-	following.button(":material/chevron_right:", help="Next position", on_click=set_ply, args=(ply + 1,), disabled=ply == game.total_plies, width="stretch")
-	final.button(":material/last_page:", help="Final position", on_click=set_ply, args=(game.total_plies,), disabled=ply == game.total_plies, width="stretch")
+	st.html("""<style>
+	.st-key-move_navigation [data-testid="stHorizontalBlock"] { flex-wrap: nowrap; }
+	.st-key-move_navigation [data-testid="stColumn"] { min-width: 0; width: auto; flex: 1 1 0; }
+	</style>""")
+	with st.container(key="move_navigation"):
+		first, previous, following, final = st.columns(4, gap="small")
+		first.button(":material/first_page:", help="First position", on_click=set_ply, args=(0,), disabled=ply == 0, width="stretch")
+		previous.button(":material/chevron_left:", help="Previous position", on_click=set_ply, args=(ply - 1,), disabled=ply == 0, width="stretch")
+		following.button(":material/chevron_right:", help="Next position", on_click=set_ply, args=(ply + 1,), disabled=ply == game.total_plies, width="stretch")
+		final.button(":material/last_page:", help="Final position", on_click=set_ply, args=(game.total_plies,), disabled=ply == game.total_plies, width="stretch")
 
 	st.radio("Board orientation", ["White", "Black"], horizontal=True, key="orientation")
 	st.slider("Position", 0, game.total_plies, key="position_slider", on_change=select_slider_position)
@@ -179,14 +360,25 @@ with board_column:
 	st.write(f":primary[**Current move:**]  {move_label(position)}")
 	st.write(f":primary[**{side_to_move} to move**]")
 
-with history_column:
-	st.subheader("Move history")
-	with st.container(height=560, border=False):
-		st.radio(
-			"Move history",
-			range(len(game.positions)),
-			format_func=lambda index: move_label(game.positions[index]),
-			key="move_history",
-			on_change=select_history_position,
-			label_visibility="collapsed",
-		)
+if full_analysis is not None:
+	st.divider()
+	st.subheader("Evaluation graph")
+	graph_id = sha256(repr(full_key).encode("utf-8")).hexdigest()[:16]
+	graph_key = f"evaluation_graph_{graph_id}_{ply}"
+	st.plotly_chart(
+		evaluation_figure(game, full_analysis, ply), key=graph_key,
+		on_select=lambda key=graph_key: select_graph_position(key), selection_mode="points",
+		config={"displayModeBar": False},
+	)
+
+	st.subheader("Player statistics")
+	white_column, black_column = st.columns(2)
+	for column, name, stats in ((white_column, "White", full_analysis.white), (black_column, "Black", full_analysis.black)):
+		with column:
+			st.markdown(f"**{name}**")
+			average = f"{stats.average_centipawn_loss:.1f}" if stats.average_centipawn_loss is not None else "Not available"
+			st.write(f"Moves: {stats.total_moves} | Scored: {stats.scored_moves} | Average CPL: {average}")
+			for classification in MoveClassification:
+				style = CLASSIFICATION_STYLES[classification]
+				st.html(f'<div><span style="display:inline-block;background:{style.color};color:#101518;font-weight:700;padding:1px 5px;border-radius:3px">{style.symbol} {style.label}</span>: {stats.classification_counts[classification]}</div>')
+	st.plotly_chart(statistics_figure(full_analysis), key=f"statistics_{graph_id}", config={"displayModeBar": False})

@@ -266,6 +266,64 @@ def test_last_move_highlighting():
     assert len(highlighted) == 2
 
 
+@pytest.mark.parametrize("classification,color", [
+    ("Mistake", "#DF842C"),
+    ("Blunder", "#DC4545"),
+    ("Best", None),
+    ("Excellent", None),
+    ("Good", None),
+    ("Inaccuracy", None),
+    ("Unclassified", None),
+    (None, None),
+])
+@pytest.mark.parametrize("flipped", [False, True])
+def test_classification_highlighting(classification, color, flipped):
+    from src.models import MoveClassification
+
+    game = parse_pgn("1. e4 f6 2. Qh5+ *")
+    kind = MoveClassification(classification) if classification else None
+    svg = render_board(game.positions[-1], flipped=flipped, recommended_move="g7g6", classification=kind)
+    last_squares = _svg_elements(svg, "lastmove")
+
+    assert len(last_squares) == 2
+    assert {square for square in ("d1", "h5") if any(square in item.get("class", "").split() for item in last_squares)} == {"d1", "h5"}
+    if color:
+        assert {item.get("fill") for item in last_squares} == {color}
+    else:
+        assert {item.get("fill") for item in last_squares}.issubset({"#92e6f4", "#4cc9f0"})
+    assert _svg_elements(svg, "check") and _svg_elements(svg, "arrow")
+    assert not _svg_elements(render_board(game.positions[0], classification=kind), "lastmove")
+
+
+@pytest.mark.parametrize("flipped", [False, True])
+def test_recommended_move_arrow_preserves_highlights(flipped):
+    game = parse_pgn("1. e4 f6 2. Qh5+ *")
+    position = game.positions[-1]
+    svg = render_board(position, flipped=flipped, recommended_move="g7g6")
+    assert _svg_elements(svg, "arrow")
+    assert len(_svg_elements(svg, "lastmove")) == 2
+    assert len(_svg_elements(svg, "check")) == 1
+    assert not _svg_elements(render_board(position, flipped=flipped), "arrow")
+
+
+@pytest.mark.parametrize("flipped", [False, True])
+@pytest.mark.parametrize("next_move,alternative,expected", [
+    (None, None, set()),
+    ("g7g6", None, {"#4cc9f0cc"}),
+    (None, "d1h5", {"#ffb547cc"}),
+    ("g7g6", "d1h5", {"#4cc9f0cc", "#ffb547cc"}),
+])
+def test_independent_move_arrows(flipped, next_move, alternative, expected):
+    position = parse_pgn("1. e4 f6 2. Qh5+ *").positions[-1]
+    svg = render_board(position, flipped=flipped, recommended_move=next_move, alternative_move=alternative)
+    arrow_lines = [element for element in _svg_elements(svg, "arrow") if element.tag.endswith("line")]
+
+    assert {element.get("stroke") for element in arrow_lines} == expected
+    assert len(arrow_lines) == len(expected)
+    assert len(_svg_elements(svg, "lastmove")) == 2
+    assert len(_svg_elements(svg, "check")) == 1
+
+
 @pytest.mark.parametrize("flipped", [False, True])
 def test_check_highlighting(flipped):
     game = parse_pgn("1. f3 e5 2. g4 Qh4# 0-1")
